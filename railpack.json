@@ -1,0 +1,6 @@
+{
+  "deploy": {
+    "startCommand": "python supervisor.py",
+    "variables": { "PYTHONUNBUFFERED": "1" }
+  }
+}

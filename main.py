@@ -207,7 +207,8 @@ def get_bot_token():
     t = os.getenv("BOT_TOKEN", "").strip()
     if not t and sys.stdin and hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
         try:
-            t = input("Введите токен Telegram-бота (BOT_TOKEN): ").strip()
+            from getpass import getpass
+            t = getpass("Введите токен Telegram-бота (BOT_TOKEN): ").strip()
             if t:
                 os.environ["BOT_TOKEN"] = t
                 with open(".env", "a", encoding="utf-8") as f:
@@ -219,13 +220,17 @@ def get_bot_token():
 TOKEN = get_bot_token()
 LEAGUE_ID = int(os.getenv("LEAGUE_ID", "2"))
 DEFAULT_TEAM = (os.getenv("DEFAULT_TEAM") or os.getenv("TEAM_NAME") or "БК Путилково").strip() or "БК Путилково"
-CHECK_INTERVAL_SEC = 300
-CHATS_FILE = "chats.json"
+CHECK_INTERVAL_SEC = 10
+CHATS_FILE = os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", ""), "chats.json")
 
 CONFIG_LOCK = threading.RLock()
+PENDING_CHATS = None
 
 def load_chats_config() -> dict:
     with CONFIG_LOCK:
+        # После сбоя диска не перечитываем старые отметки отправки поверх новых.
+        if PENDING_CHATS is not None:
+            save_chats_config(PENDING_CHATS)
         if os.path.exists(CHATS_FILE):
             try:
                 with open(CHATS_FILE, "r", encoding="utf-8") as f:
@@ -258,6 +263,7 @@ def load_chats_config() -> dict:
         return {}
 
 def save_chats_config(data: dict):
+    global PENDING_CHATS
     with CONFIG_LOCK:
         tmp_path = CHATS_FILE + ".tmp"
         bak_path = CHATS_FILE + ".bak"
@@ -286,6 +292,7 @@ def save_chats_config(data: dict):
 
             # 3. Атомарная замена файла
             os.replace(tmp_path, CHATS_FILE)
+            PENDING_CHATS = None
 
             # 4. Fsync директории на POSIX системах (Termux/Linux)
             if hasattr(os, "O_DIRECTORY") and hasattr(os, "open") and os.name != "nt":
@@ -299,7 +306,9 @@ def save_chats_config(data: dict):
                 except Exception:
                     pass
         except Exception as e:
+            PENDING_CHATS = data
             safe_print(f"⚠️ Ошибка атомарного сохранения {CHATS_FILE}: {e}")
+            raise
 
 def update_chat(chat_id: int | str, mutator) -> bool:
     """Атомарный read-modify-write одной записи чата под блокировкой.
@@ -344,7 +353,7 @@ def is_group_admin(chat_id: str | int, user_id: int) -> bool:
 ABL_GAMES_CACHE = []
 ABL_GAMES_CACHE_TIME = 0.0
 ABL_CACHE_LOCK = threading.Lock()
-ABL_FRESH_TTL_SEC = 60          # свежий кэш отдаём без запроса (снимает нагрузку от частых /game)
+ABL_FRESH_TTL_SEC = CHECK_INTERVAL_SEC
 ABL_STALE_TTL_SEC = 6 * 3600    # устаревший кэш годится как фолбэк при сбое API
 ABL_ATTEMPTS = 3
 ABL_TIMEOUT = (10, 30)
@@ -375,32 +384,77 @@ def _fetch_abl_page(url: str, headers: dict) -> tuple:
                 time.sleep(2.0 * attempt)
     raise last_err
 
-def fetch_raw_abl_games(fallback_to_cache: bool = False) -> list | None:
+ABL_TEAM_IDS = {}
+ABL_TEAM_IDS_TIME = 0.0
+
+def _refresh_team_ids():
+    """Сверяем имена с каталогом сезона. ID не сохраняется в привязке."""
+    global ABL_TEAM_IDS, ABL_TEAM_IDS_TIME
+    if time.time() - ABL_TEAM_IDS_TIME < 3600:
+        return
+    try:
+        _, catalog = _season_catalog()
+        index = {}
+        for row in catalog:
+            team = row["team"]
+            for key in (clean_homo(team["name"]), clean_alnum(translit_ru(team["name"]))):
+                if key:
+                    index.setdefault(key, set()).add(int(team["id"]))
+        ABL_TEAM_IDS = index
+    except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError) as e:
+        safe_print(f"⚠️ Каталог ABL недоступен: {e}")
+    ABL_TEAM_IDS_TIME = time.time()
+
+def _team_id(name):
+    ids = ABL_TEAM_IDS.get(clean_homo(name)) or ABL_TEAM_IDS.get(clean_alnum(translit_ru(name)))
+    return next(iter(ids)) if ids and len(ids) == 1 else None
+
+def _matches_side(name, team_id, side):
+    if team_id and side and side.get("id"):
+        return team_id == side["id"]
+    return match_text(name, (side or {}).get("name") or "")
+
+
+def fetch_raw_abl_games(fallback_to_cache: bool = False, *, watch_teams=None) -> list | None:
     """Возвращает список игр лиги.
     - Свежий кэш (< ABL_FRESH_TTL_SEC) отдаётся сразу.
     - Сетевые сбои повторяются несколько раз с паузой.
     - При полном отказе API отдаётся последний удачный ответ (если не слишком старый)."""
     global ABL_GAMES_CACHE, ABL_GAMES_CACHE_TIME
-    with ABL_CACHE_LOCK:
-        if ABL_GAMES_CACHE and time.time() - ABL_GAMES_CACHE_TIME < ABL_FRESH_TTL_SEC:
-            return ABL_GAMES_CACHE
-
     url = f"https://mtgame.ru/api/v1/league/{LEAGUE_ID}/games/"
+    if watch_teams is None:
+        with ABL_CACHE_LOCK:
+            if ABL_GAMES_CACHE and time.time() - ABL_GAMES_CACHE_TIME < ABL_FRESH_TTL_SEC:
+                return ABL_GAMES_CACHE
+    else:
+        # Отдельный свежий запрос для рассылки. Срез одной команды не попадает в кэш команд.
+        since = datetime.now(timezone.utc).date() - timedelta(days=1)
+        url += f"?status=open&date_from={since}&size=500"
+        _refresh_team_ids()
+        if len(watch_teams) == 1:
+            team_id = _team_id(next(iter(watch_teams)))
+            if team_id:
+                url += f"&team_id={team_id}"
     headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://ablforpeople.com/"}
     try:
         games = []
+        separator = "&" if "?" in url else "?"
         for page in range(1, ABL_MAX_PAGES + 1):
-            data, resp_headers = _fetch_abl_page(url if page == 1 else f"{url}?page={page}", headers)
+            data, resp_headers = _fetch_abl_page(url if page == 1 else f"{url}{separator}page={page}", headers)
             games.extend(data)
             # Дальше только прошедшие игры — останавливаемся
-            if not resp_headers.get("X-Page-Next-Link") or not _page_has_future(data):
+            if not resp_headers.get("X-Page-Next-Link") or (watch_teams is None and not _page_has_future(data)):
                 break
+        if watch_teams is not None:
+            return games
         with ABL_CACHE_LOCK:
             ABL_GAMES_CACHE = games
             ABL_GAMES_CACHE_TIME = time.time()
         return games
     except Exception as e:
         safe_print(f"⚠️ Сбой при запросе к ABL API после {ABL_ATTEMPTS} попыток: {e}")
+        if watch_teams is not None:
+            return None
 
     with ABL_CACHE_LOCK:
         age = time.time() - ABL_GAMES_CACHE_TIME
@@ -473,57 +527,12 @@ def fetch_next_game(team_name: str, division_name: str = ""):
     if resp is None:
         return None, "⚠️ Не удалось получить данные о расписании ABL (ошибка сети/сервера). Попробуйте позже."
 
-    now = datetime.now(timezone.utc)
-    upcoming = []
-
-    for g in resp:
-        if not isinstance(g, dict):
-            continue
-        if g.get("status") != "open":
-            continue
-        t1 = (g.get("team") or {}).get("name") or ""
-        t2 = (g.get("competitor_team") or {}).get("name") or ""
-        is_left = match_text(team_name, t1)
-        is_right = match_text(team_name, t2)
-
-        if is_left or is_right:
-            dt_str = g.get("datetime")
-            if dt_str:
-                try:
-                    dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    if dt >= now:
-                        upcoming.append((dt, g, is_left, t1, t2))
-                except Exception:
-                    pass
-
+    upcoming = _team_upcoming(resp, team_name, division_name, datetime.now(timezone.utc))
     if not upcoming:
         return None, f"Пока нет открытых назначенных игр для команды *{team_name}*."
 
-    upcoming.sort(key=lambda x: x[0])
-    dt, g, is_left, t1, t2 = upcoming[0]
-    msk_dt = dt.astimezone(MOSCOW_TZ)
-
-    tour = g.get("tournament_tour")
-    tour_str = f" ({tour} тур)" if tour else ""
-    division = (g.get("tournament") or {}).get("name") or "ABL"
-    court = (g.get("tournament_court") or {}).get("name") or ""
-    loc = g.get("location") or ""
-    place = f"{court} ({loc})" if court and court != loc else (court or loc or "Уточняется")
-
-    # Слева = светлая, справа = черная
-    form = "⚪️ СВЕТЛАЯ" if is_left else "⚫️ ЧЁРНАЯ"
-
-    text = (
-        f"🏀 *Расписание игры{tour_str}*\n\n"
-        f"⚔️ *Матч:* {t1} — {t2}\n"
-        f"🏆 *Дивизион:* {division}\n"
-        f"📅 *Когда:* {msk_dt.strftime('%d.%m.%Y в %H:%M')} (МСК)\n"
-        f"📍 *Зал:* {place}\n"
-        f"👕 *Форма:* {form}"
-    )
-    return g.get("id"), text
+    _, game, is_left, _, _ = upcoming[0]
+    return game.get("id"), format_game_card(game, is_left)
 
 def fetch_schedule(team_name: str, division_name: str = "") -> str:
     parsed_team, _ = parse_team_and_division(team_name)
@@ -539,14 +548,15 @@ def fetch_schedule(team_name: str, division_name: str = "") -> str:
     now = datetime.now(timezone.utc)
     min_dt = datetime.min.replace(tzinfo=timezone.utc)
     team_games = []
+    team_id = _team_id(team_name)
 
     for g in resp:
         if not isinstance(g, dict):
             continue
         t1 = (g.get("team") or {}).get("name") or ""
         t2 = (g.get("competitor_team") or {}).get("name") or ""
-        is_left = match_text(team_name, t1)
-        is_right = match_text(team_name, t2)
+        is_left = _matches_side(team_name, team_id, g.get("team"))
+        is_right = _matches_side(team_name, team_id, g.get("competitor_team"))
 
         if is_left or is_right:
             dt_str = g.get("datetime")
@@ -671,15 +681,23 @@ def format_scout_report(team: dict, season: dict, rows: list, game_date=None, at
     return "\n\n".join(paragraphs)
 
 
-def _scout_named_team(team_name: str) -> tuple | str:
-    """Ищет команду в каталоге последнего сезона, независимо от расписания чата."""
+def _season_catalog():
     headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://ablforpeople.com/"}
     seasons, _ = _fetch_abl_page(f"https://mtgame.ru/api/v1/league/{LEAGUE_ID}/tournament_seasons/?not_closed=1&size=100", headers)
     if not seasons:
-        return "В ABL пока нет доступного сезона."
+        return None, []
     # API возвращает сезоны от нового к старому; старые тоже могут иметь status=open.
     season_id = int(seasons[0]["id"])
     catalog, _ = _fetch_abl_page(f"https://mtgame.ru/api/v1/tournament_season/{season_id}/teams/?short=1", headers)
+    return seasons[0], catalog
+
+
+def _scout_named_team(team_name: str) -> tuple | str:
+    """Ищет команду в каталоге последнего сезона, независимо от расписания чата."""
+    season, catalog = _season_catalog()
+    if not season:
+        return "В ABL пока нет доступного сезона."
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://ablforpeople.com/"}
     teams = {row["team"]["id"]: row["team"] for row in catalog}
     # Точное каноническое имя важнее частичного совпадения и турнирных псевдонимов:
     # HDXСЕВЕР и HDxSEVER WOMEN — разные команды, даже если у второй псевдоним HDxSEVER.
@@ -699,7 +717,7 @@ def _scout_named_team(team_name: str) -> tuple | str:
         return f"Для команды {team['name'][:100]} пока нет турнира в текущем сезоне."
     tournament = max(tournaments, key=lambda t: (t.get("date") or "", t["id"]))
     membership_id = next(row["id"] for row in memberships if row["tournament"]["id"] == tournament["id"])
-    return team, {**seasons[0], "current_tournament_id": tournament["id"],
+    return team, {**season, "current_tournament_id": tournament["id"],
                   "current_tournament_team_id": membership_id}
 
 
@@ -863,12 +881,12 @@ def send_poll(chat_id: int | str, question: str, options: list[str] = None, repl
     payload = {
         "chat_id": chat_id,
         "question": question[:300],
-        "options": list(options),
+        "options": [{"text": option} for option in options],
         "is_anonymous": False,
         "allows_multiple_answers": False,
     }
     if reply_to_message_id:
-        payload["reply_to_message_id"] = int(reply_to_message_id)
+        payload["reply_parameters"] = {"message_id": int(reply_to_message_id)}
 
     while attempt < SEND_ATTEMPTS:
         attempt += 1
@@ -900,8 +918,8 @@ def send_poll(chat_id: int | str, question: str, options: list[str] = None, repl
                 disable_chat(chat_id, err_desc)
                 return None
 
-            if "reply_to_message_id" in payload:
-                del payload["reply_to_message_id"]
+            if "reply_parameters" in payload:
+                del payload["reply_parameters"]
                 attempt -= 1
                 continue
 
@@ -986,13 +1004,14 @@ def _mark_sent(chat_id: str, team: str, keys: list, last_game_id=None, announcem
 
 def _team_upcoming(raw_games: list, team: str, division: str, now_utc: datetime) -> list:
     upcoming = []
+    team_id = _team_id(team)
     for g in raw_games:
         if not isinstance(g, dict) or g.get("status") != "open":
             continue
         t1 = (g.get("team") or {}).get("name") or ""
         t2 = (g.get("competitor_team") or {}).get("name") or ""
-        is_left = match_text(team, t1)
-        is_right = match_text(team, t2)
+        is_left = _matches_side(team, team_id, g.get("team"))
+        is_right = _matches_side(team, team_id, g.get("competitor_team"))
         if is_left or is_right:
             dt = parse_game_dt(g)
             if dt and dt >= now_utc:
@@ -1000,15 +1019,19 @@ def _team_upcoming(raw_games: list, team: str, division: str, now_utc: datetime)
     upcoming.sort(key=lambda x: x[0])
     return upcoming
 
-MONITOR_RETRY_SEC = 60  # повторная проверка после сбоя API
+MONITOR_RETRY_SEC = 60  # пауза после исчерпания попыток запроса ABL
 
 def monitor_tick(now_utc: datetime | None = None) -> bool:
     """Одна итерация мониторинга. Возвращает False, если данные ABL получить не удалось."""
     now_utc = now_utc or datetime.now(timezone.utc)
-    raw_games = fetch_raw_abl_games(fallback_to_cache=True)
-    if not raw_games:
+    cfg = load_chats_config()
+    teams = {c["team"] for c in cfg.values() if isinstance(c, dict) and c.get("enabled", True) and c.get("team")}
+    if not teams:
+        return True
+    raw_games = fetch_raw_abl_games(watch_teams=teams)
+    if raw_games is None:
         return False
-
+    # За время запроса пользователь мог сменить привязку или отключить рассылку.
     cfg = load_chats_config()
     for s_chat_id, info in cfg.items():
         touch_heartbeat(MONITOR_HEARTBEAT_FILE)
@@ -1016,7 +1039,7 @@ def monitor_tick(now_utc: datetime | None = None) -> bool:
             if not isinstance(info, dict) or info.get("enabled") is False:
                 continue
             team = info.get("team")
-            if not team:
+            if team not in teams:
                 continue
             division = info.get("division", "")
             stages = set(info.get("reminded_stages") or [])
@@ -1057,15 +1080,20 @@ def monitor_tick(now_utc: datetime | None = None) -> bool:
 
 def auto_monitor_loop():
     """Публикует один анонс с опросом для каждого нового назначенного матча."""
-    time.sleep(5)
+    connected = False
     while True:
+        started = time.monotonic()
         touch_heartbeat(MONITOR_HEARTBEAT_FILE)
         ok = False
         try:
             ok = monitor_tick()
         except Exception as e:
             safe_print(f"⚠️ Ошибка в auto_monitor_loop: {e}")
-        time.sleep(CHECK_INTERVAL_SEC if ok else MONITOR_RETRY_SEC)
+        if ok and not connected:
+            safe_print(f"✅ Мониторинг работает, интервал {CHECK_INTERVAL_SEC} сек.")
+        connected = ok
+        elapsed = time.monotonic() - started
+        time.sleep(max(1, CHECK_INTERVAL_SEC - elapsed) if ok else MONITOR_RETRY_SEC)
 
 
 import http.server
@@ -1116,7 +1144,8 @@ def process_message(msg: dict):
         args = parts[1].strip() if len(parts) > 1 else ""
         cmd = cmd_token.split("@")[0].lower()
 
-        safe_print(f"🤖 [{chat_id}] {raw_text}")
+        if re.fullmatch(r"/[a-zа-я_]{1,32}", cmd):
+            safe_print(f"🤖 {cmd}")
         cfg = load_chats_config()
 
         # --- 1. СПРАВКА И ПОМОЩЬ ---
@@ -1267,8 +1296,7 @@ def process_message(msg: dict):
             raw_games = fetch_raw_abl_games(fallback_to_cache=True) or []
             g_match = next((g for g in raw_games if isinstance(g, dict) and g.get("id") == game_id), None)
             if g_match:
-                t1 = (g_match.get("team") or {}).get("name") or ""
-                is_left = match_text(team_query, t1)
+                is_left = _matches_side(team_query, _team_id(team_query), g_match.get("team"))
                 poll_q = build_poll_question(g_match, is_left)
             else:
                 poll_q = f"🏀 Игра {team_query}: будешь?"
@@ -1349,8 +1377,14 @@ def run_bot():
     if not TOKEN:
         safe_print("❌ ОШИБКА: Токен бота не найден! Проверьте файл .env")
         return
-    safe_print("Бот запущен")
-    threading.Thread(target=start_render_web_server, daemon=True).start()
+    if os.getenv("RAILWAY_PROJECT_ID"):
+        volume = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
+        if not volume or not os.path.isdir(volume) or not os.access(volume, os.W_OK):
+            safe_print("❌ Недоступен диск Railway. Проверьте RAILWAY_VOLUME_MOUNT_PATH.")
+            return
+    else:
+        threading.Thread(target=start_render_web_server, daemon=True).start()
+    safe_print(f"Бот запущен. Чатов в конфигурации: {len(load_chats_config())}")
     threading.Thread(target=auto_monitor_loop, name="monitor", daemon=True).start()
 
     # Команды обрабатываются в пуле потоков: медленный ответ ABL API или Telegram
@@ -1367,6 +1401,7 @@ def run_bot():
 
     poll = _poll_session()
     offset = 0
+    connected = False
     consecutive_errors = 0
     first_error_at = 0.0
 
@@ -1413,6 +1448,9 @@ def run_bot():
 
             if consecutive_errors >= POLL_ERRORS_BEFORE_LOG:
                 safe_print(f"✅ Связь с Telegram восстановлена (простой {time.time() - first_error_at:.0f} сек)")
+            if not connected:
+                safe_print("✅ Telegram принимает запросы бота.")
+                connected = True
             consecutive_errors = 0
 
             for u in resp_data.get("result", []):

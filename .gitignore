@@ -5,6 +5,11 @@ chats.json
 chats.txt
 last_game_id.txt
 .env
+.env.*
+!.env.example
+.codex-attachments/
+.claude-flow/
+.swarm/
 chats.json.*
 .bot.lock
 .bot.pid

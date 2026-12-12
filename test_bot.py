@@ -10,6 +10,8 @@ import main
 def reset_abl_cache():
     main.ABL_GAMES_CACHE = []
     main.ABL_GAMES_CACHE_TIME = 0.0
+    main.ABL_TEAM_IDS = {}
+    main.ABL_TEAM_IDS_TIME = 0.0
 
 class TestAblBot(unittest.TestCase):
     def test_log_hides_telegram_token_in_network_exception(self):
@@ -23,6 +25,19 @@ class TestAblBot(unittest.TestCase):
 
         self.assertNotIn(token, output.getvalue())
         self.assertIn("/getUpdates: Failed to resolve 'api.telegram.org'", output.getvalue())
+
+    def test_commands_do_not_log_private_arguments(self):
+        from io import StringIO
+        with patch("sys.stdout", new_callable=StringIO) as out, patch("main.send_msg"):
+            main.process_message({"text": "/help private-argument", "chat": {"id": 123}})
+        self.assertNotIn("private-argument", out.getvalue())
+
+    def test_railway_needs_a_persistent_volume_before_starting(self):
+        with patch.dict(os.environ, RAILWAY_PROJECT_ID="test", RAILWAY_VOLUME_MOUNT_PATH=""), \
+             patch("main.threading.Thread", side_effect=AssertionError("started without storage")), \
+             patch("main.safe_print") as log:
+            main.run_bot()
+        self.assertIn("RAILWAY_VOLUME_MOUNT_PATH", log.call_args.args[0])
 
     def setUp(self):
         reset_abl_cache()
@@ -750,6 +765,99 @@ class TestReliability(unittest.TestCase):
 
     # --- Однократные уведомления о публикации расписания ---
 
+    @patch("main.send_poll", return_value=43)
+    @patch("main.send_msg", return_value=42)
+    @patch("main.http_get")
+    def test_watcher_reads_new_schedule_even_with_a_fresh_command_cache(self, get, send, poll):
+        main.save_chats_config({"1": {"team": "БК Путилково"}})
+        game = _game(50, 30)
+        game["team"]["id"] = 8329
+        other = _game(60, 35, team="BOOMS", opp="Метеор")
+        main.ABL_GAMES_CACHE = [other]
+        main.ABL_GAMES_CACHE_TIME = main.time.time()
+        def respond(url, **kwargs):
+            if "tournament_seasons/" in url:
+                return _ok_resp([{"id": 231}])
+            if "/teams/" in url:
+                return _ok_resp([{"team": game["team"], "tournament_id": 4363}])
+            self.assertIn("team_id=8329", url)
+            self.assertIn("date_from=", url)
+            self.assertIn("status=open", url)
+            return _ok_resp([game])
+        get.side_effect = respond
+        self.assertTrue(main.monitor_tick())
+        self.assertTrue(main.monitor_tick())
+        send.assert_called_once()
+        poll.assert_called_once()
+        self.assertEqual(sum("/games/" in c.args[0] for c in get.call_args_list), 2)
+        # Фильтр подписки не ограничивает выбор команды для разового запроса.
+        msg = {"chat": {"id": 1, "type": "group"}}
+        main.process_message({**msg, "text": "/game BOOMS"})
+        self.assertIn("BOOMS — Метеор", send.call_args.args[1])
+        main.process_message({**msg, "text": "/game Сатурн"})
+        self.assertIn("Пока нет", send.call_args.args[1])
+        self.assertEqual(main.load_chats_config()["1"]["team"], "БК Путилково")
+
+    @patch("main.send_poll", return_value=43)
+    @patch("main.send_msg", return_value=42)
+    @patch("main.http_get")
+    def test_several_subscriptions_share_one_fresh_league_check(self, get, send, poll):
+        main.save_chats_config({"1": {"team": "Метеор"}, "2": {"team": "BOOMS"},
+                                "3": {"team": "Спартак", "enabled": False}})
+        get.side_effect = [_ok_resp([]), _ok_resp([_game(4, 3, "Метеор"), _game(5, 6, "BOOMS")])]
+        with patch("main._season_catalog", return_value=(None, [])):
+            self.assertTrue(main.monitor_tick())
+            send.assert_not_called()
+            self.assertTrue(main.monitor_tick())
+        self.assertEqual(get.call_count, 2)
+        self.assertNotIn("team_id=", get.call_args.args[0])
+        self.assertIn("status=open", get.call_args.args[0])
+        self.assertEqual([c.args[0] for c in poll.call_args_list], ["1", "2"])
+        self.assertIn("Метеор", send.call_args_list[0].args[1])
+        self.assertIn("BOOMS", send.call_args_list[1].args[1])
+
+    @patch("main.send_poll", return_value=43)
+    @patch("main.send_msg", return_value=42)
+    @patch("main.http_get")
+    def test_explicit_and_subscribed_names_do_not_mix_similar_teams(self, get, send, poll):
+        main.save_chats_config({"1": {"team": "HDXSEVER"}, "2": {"team": "Метеор"}})
+        men = _game(50, 20, "HDXСЕВЕР")
+        women = _game(51, 10, "HDxSEVER WOMEN")
+        men["team"]["id"], women["team"]["id"] = 18417, 14352
+        get.return_value = _ok_resp([women])
+        catalog = [{"team": men["team"]}, {"team": women["team"]}]
+        with patch("main._season_catalog", return_value=({}, catalog)):
+            main.monitor_tick()
+            send.assert_not_called()
+            self.assertIsNone(main.fetch_next_game("HDXSEVER")[0])
+            self.assertEqual(main.fetch_next_game("HDxSEVER WOMEN")[0], 51)
+            get.return_value = _ok_resp([women, men])
+            main.monitor_tick()
+        poll.assert_called_once()
+        self.assertNotIn("WOMEN", send.call_args.args[1])
+
+    def test_volume_write_failure_does_not_repeat_delivered_announcement(self):
+        main.save_chats_config({"1": {"team": "Метеор"}})
+        with patch("main.fetch_raw_abl_games", return_value=[_game(20, 2, "Метеор")]), \
+             patch("main.send_msg", return_value=111) as send, patch("main.send_poll", return_value=222) as poll:
+            with patch("main.os.replace", side_effect=OSError("disk full")):
+                main.monitor_tick()
+            main.monitor_tick()
+            main.monitor_tick()
+        send.assert_called_once()
+        poll.assert_called_once()
+        self.assertEqual(main.load_chats_config()["1"]["reminded_stages"], ["20:announced", "20:poll"])
+
+    def test_monitor_runs_immediately_and_rechecks_in_ten_seconds(self):
+        events = []
+        def stop(delay):
+            events.append(round(delay))
+            raise InterruptedError
+        with patch("main.monitor_tick", side_effect=lambda: events.append("check") or True), \
+             patch("main.time.sleep", side_effect=stop), self.assertRaises(InterruptedError):
+            main.auto_monitor_loop()
+        self.assertEqual(events, ["check", 10])
+
     def _run_tick(self, games, send_ret=1):
         with patch("main.fetch_raw_abl_games", return_value=games), \
              patch("main.send_poll", return_value=2), \
@@ -785,6 +893,7 @@ class TestReliability(unittest.TestCase):
         self.assertEqual(ms.call_count, 1)
 
     def test_tick_reports_failure_when_api_down(self):
+        main.save_chats_config({"1": {"team": "Метеор"}})
         ok, ms = self._run_tick(None)
         self.assertFalse(ok)
         ms.assert_not_called()
@@ -884,10 +993,10 @@ class TestPollFunctionality(unittest.TestCase):
         call_json = mock_post.call_args[1]["json"]
         self.assertEqual(call_json["chat_id"], "12345")
         self.assertEqual(call_json["question"], "Игра vs ЦСКА: будешь?")
-        self.assertEqual(call_json["options"], ["Буду", "Не буду"])
+        self.assertEqual(call_json["options"], [{"text": "Буду"}, {"text": "Не буду"}])
         self.assertFalse(call_json["is_anonymous"])
         self.assertFalse(call_json["allows_multiple_answers"])
-        self.assertEqual(call_json["reply_to_message_id"], 55)
+        self.assertEqual(call_json["reply_parameters"]["message_id"], 55)
 
     @patch("main.send_poll", return_value=888)
     @patch("main.send_msg", return_value=777)

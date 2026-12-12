@@ -14,7 +14,7 @@ HEARTBEAT_FILES = [
     os.path.join(SCRIPT_DIR, ".heartbeat.monitor"),
 ]
 # Цикл опроса обновляет пульс минимум раз в ~60 сек (long-poll + backoff),
-# мониторинг — раз в 5 мин (+ до ~2 мин на рассылку). Берём с запасом.
+# мониторинг — каждые 10 сек, с запасом на длинные повторы рассылки.
 HEARTBEAT_LIMITS = [180, 900]
 STARTUP_GRACE_SEC = 120
 
